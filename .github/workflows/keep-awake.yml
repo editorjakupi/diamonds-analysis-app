@@ -1,11 +1,21 @@
-# Keep Streamlit Cloud awake (always-reachable) by pinging the public app URL.
+# Keep Streamlit Cloud awake + prevent GitHub from disabling this schedule.
+# GitHub auto-disables scheduled workflows after 60 days with no repo activity
+# (commits/PRs/issues). Workflow runs alone do NOT count — so we also push a
+# tiny weekly commit to reset that clock.
 name: Keep Streamlit Awake
 
 on:
   schedule:
-    # Every 10 minutes
-    - cron: "*/10 * * * *"
+    # Ping often enough that Streamlit Community Cloud stays warm
+    - cron: "*/20 * * * *"
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: keep-streamlit-awake
+  cancel-in-progress: false
 
 jobs:
   ping:
@@ -26,3 +36,42 @@ jobs:
             2*|3*) exit 0 ;;
             *) echo "Unexpected status"; exit 1 ;;
           esac
+
+  # Resets GitHub's 60-day "scheduled workflow inactivity" timer.
+  # Runs only once per week even though the workflow triggers every 20 minutes.
+  keep_repo_active:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Skip unless Sunday 00:00–00:40 UTC
+        id: gate
+        run: |
+          # schedule drift: Actions cron is often delayed; allow a small window
+          dow=$(date -u +%u)   # 7 = Sunday
+          hour=$(date -u +%H)
+          min=$(date -u +%M)
+          if [ "$dow" = "7" ] && [ "$hour" = "00" ] && [ "$min" -lt 40 ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Skip weekly activity commit (not in Sunday window)."
+          fi
+
+      - name: Checkout
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Commit activity heartbeat
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p .github
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/last-activity
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/last-activity
+          if git diff --staged --quiet; then
+            echo "No change"
+            exit 0
+          fi
+          git commit -m "chore: keep scheduled workflows active"
+          git push
